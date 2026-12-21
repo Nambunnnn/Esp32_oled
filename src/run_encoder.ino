@@ -524,38 +524,16 @@ static void setPivotTurn(bool turnRight, int speed)
   }
 }
 
-// Time short corrections independently of OLED refreshes. Keep integrating
-// the gyro during longer pulses so their motion is included in the next check.
-static void pulsePivot(bool turnRight, int power, unsigned long durationUs)
-{
-  setPivotTurn(turnRight, power);
-  const unsigned long startUs = micros();
-  unsigned long elapsedUs = 0;
-  while (elapsedUs < durationUs)
-  {
-    const unsigned long remainingUs = durationUs - elapsedUs;
-    if (remainingUs <= 2000)
-    {
-      delayMicroseconds(remainingUs);
-      break;
-    }
-    delay(1);
-    if (!sampleCompass())
-    {
-      abortMotion("Gyro signal lost during correction");
-    }
-    elapsedUs = micros() - startUs;
-  }
-  stopDrive();
-}
-
 void turnGyroDegrees(float degrees, bool turnRight)
 {
-  const int MAX_TURN_POWER_PERCENT = 60;
+  const int TURN_POWER_PERCENT = 75;
+  const int PULSE_POWER_PERCENT = 100;
+  const unsigned long MAX_PULSE_MS = 60;
   const float TURN_TOLERANCE = 1.0f;
   const float STILL_RATE_DPS = 3.0f;
-  const unsigned long SETTLE_MS = 150;
-  const float BRAKE_LEAD_SECONDS = 0.10f;
+  const unsigned long SETTLE_MS = 30;
+  const float BRAKE_LEAD_SECONDS = 0.04f;
+  const float MAX_COAST_SECONDS = 0.12f;
   const float targetDegrees = fabsf(degrees);
   if (!isfinite(targetDegrees))
   {
@@ -583,10 +561,15 @@ void turnGyroDegrees(float degrees, bool turnRight)
   const unsigned long timeoutMs = static_cast<unsigned long>(
       fmin(UINT32_MAX / 2U, fmax(5000.0, targetDegrees * 100.0 + 3000.0)));
   unsigned long stableSince = turnStart;
-  bool correcting = false;
+  enum class Phase { MainPivot, Settling, Correction };
+  Phase phase = Phase::MainPivot;
   bool previouslyReachedTarget = false;
-  unsigned long lastPulseUs = 0;
-  float yawBeforePulse = 0.0f;
+  unsigned long pulseStartedAt = 0;
+  unsigned int pulseCount = 0;
+  float driveDirection = 1.0f;
+  float coastSeconds = BRAKE_LEAD_SECONDS;
+  float travelAtCutoff = 0.0f;
+  float rateAtCutoff = 0.0f;
 
   while (millis() - turnStart < timeoutMs)
   {
@@ -597,6 +580,10 @@ void turnGyroDegrees(float degrees, bool turnRight)
     // OLED transfers share the I2C bus and can delay yaw measurements during a fast pivot.
     if (!sampleCompass())
     {
+      if (phase == Phase::Correction)
+      {
+        abortMotion("Gyro signal lost during correction");
+      }
       stopDrive();
       stableSince = millis();
       delay(2);
@@ -616,53 +603,55 @@ void turnGyroDegrees(float degrees, bool turnRight)
     const float error = targetDegrees - travelDegrees;
     const float rate = getCompassRate() * turnSign;
     const bool reachedTarget = fabsf(error) <= TURN_TOLERANCE;
-    if (!correcting)
+    if (phase == Phase::Settling)
     {
-      // The predicted coasting distance ends the main pivot. Only a settled
-      // gyro measurement can finish the turn.
-      if (turnSign != 0.0f && error <= fmaxf(TURN_TOLERANCE, rate * BRAKE_LEAD_SECONDS))
+      if (fabsf(rate) > STILL_RATE_DPS || reachedTarget != previouslyReachedTarget)
+      {
+        stableSince = millis();
+      }
+      else if (millis() - stableSince >= SETTLE_MS)
+      {
+        if (reachedTarget)
+        {
+          resetEncoderPID();
+          Serial.printf("Turn %s: target %.2f, measured %.2f deg, %u correction pulses, %lu ms\n",
+                        turnRight ? "right" : "left", targetDegrees, travelDegrees, pulseCount, millis() - turnStart);
+          return;
+        }
+        // Use the actual coast after motor cutoff to predict where the next pulse will land.
+        if (fabsf(rateAtCutoff) > STILL_RATE_DPS)
+        {
+          coastSeconds = constrain((travelDegrees - travelAtCutoff) / rateAtCutoff, 0.0f, MAX_COAST_SECONDS);
+        }
+        driveDirection = copysignf(1.0f, error);
+        pulseStartedAt = millis();
+        ++pulseCount;
+        phase = Phase::Correction;
+      }
+    }
+
+    if (phase != Phase::Settling)
+    {
+      const bool pulsing = phase == Phase::Correction;
+      const float predictedCoast = fmaxf(0.0f, driveDirection * rate * coastSeconds);
+      const float stopLead = pulsing ? predictedCoast : fmaxf(TURN_TOLERANCE, predictedCoast);
+      if ((turnSign != 0.0f && driveDirection * error <= stopLead) ||
+          (pulsing && millis() - pulseStartedAt >= MAX_PULSE_MS))
       {
         stopDrive();
-        correcting = true;
+        travelAtCutoff = travelDegrees;
+        rateAtCutoff = rate;
         stableSince = millis();
+        phase = Phase::Settling;
       }
       else
       {
-        const float approachPower = 28.0f + 0.55f * error - 0.08f * fmaxf(rate, 0.0f);
-        const int turnPower = constrain(
-            static_cast<int>(lroundf(approachPower)), 32, MAX_TURN_POWER_PERCENT);
-        setPivotTurn(turnRight, turnPower);
+        setPivotTurn(driveDirection > 0.0f ? turnRight : !turnRight,
+                     pulsing ? PULSE_POWER_PERCENT : TURN_POWER_PERCENT);
       }
-    }
-    else if (fabsf(rate) > STILL_RATE_DPS || reachedTarget != previouslyReachedTarget)
-    {
-      stableSince = millis();
-    }
-    else if (millis() - stableSince >= SETTLE_MS)
-    {
-      if (reachedTarget)
-      {
-        resetEncoderPID();
-        Serial.printf("Turn %s: target %.2f, gyro travel %.2f, measured travel %.2f deg\n",
-                      turnRight ? "right" : "left", targetDegrees, gyroTravel * turnSign, travelDegrees);
-        return;
-      }
-      // Estimate the next pulse from the travel of the last one, including
-      // coast. A pulse that barely moved the robot calls for a longer one.
-      float pulseUsPerDegree = 3000.0f;
-      if (lastPulseUs > 0)
-      {
-        const float travel = fabsf(travelDegrees - yawBeforePulse);
-        pulseUsPerDegree = lastPulseUs / fmaxf(0.1f, travel);
-      }
-      yawBeforePulse = travelDegrees;
-      const float pulseUs = 0.8f * fabsf(error) * pulseUsPerDegree;
-      lastPulseUs = lroundf(constrain(pulseUs, 400.0f, 30000.0f));
-      pulsePivot(error > 0.0f ? turnRight : !turnRight, 35, lastPulseUs);
-      stableSince = millis();
     }
     previouslyReachedTarget = reachedTarget;
-    delay(1);
+    delay(phase == Phase::Correction ? 1 : 2);
   }
 
   stopDrive();

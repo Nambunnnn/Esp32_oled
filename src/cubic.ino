@@ -37,10 +37,10 @@ void wang1()
    const int pushAngle = 45;
 
    ao();
-   moveCubePusher(homeAngle, 300);
-   moveCubePusher(dropAngle,1000);
-   moveCubePusher(pushAngle, 300);
-   moveCubePusher(homeAngle, 350);
+   moveCubePusher(homeAngle, 100);
+   moveCubePusher(dropAngle,100);
+   moveCubePusher(pushAngle, 100);
+   moveCubePusher(homeAngle, 150);
 }
 
 void wang2()

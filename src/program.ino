@@ -370,7 +370,7 @@ void Go_Checkpoint_1(){
   left_turn();
   //goback_encoder(ENCODER_COUNTS_PER_WHEEL_LAP - 285);
   //black_stop();
-  runForwardPIDForEncoderCounts(BASE_SPEED, ENCODER_COUNTS_PER_WHEEL_LAP * 3);
+  runForwardPIDForEncoderCounts(BASE_SPEED, ENCODER_COUNTS_PER_WHEEL_LAP * 2.5);
   right_turn();
   linestop();
   right_turn();
@@ -411,7 +411,7 @@ void Go_Green_3(){
 void Go_Back(){
   runForwardPIDForEncoderCounts(BASE_SPEED, ENCODER_COUNTS_PER_WHEEL_LAP * 1);
   left_turn();
-  runForwardPIDForEncoderCounts(BASE_SPEED, ENCODER_COUNTS_PER_WHEEL_LAP * 4);
+  runForwardPIDForEncoderCounts(BASE_SPEED, ENCODER_COUNTS_PER_WHEEL_LAP * 4 + 125);
   right_turn();
   runForwardPIDForEncoderCounts(BASE_SPEED,ENCODER_COUNTS_PER_WHEEL_LAP * 3);
   left_turn();
