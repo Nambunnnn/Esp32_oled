@@ -14,14 +14,17 @@ struct HeadingPIDState
 {
   float targetYaw;
   float filteredYawRate;
+  float crossTrackCounts;
 };
 
 static EncoderPIDState encoderPID{};
-static HeadingPIDState headingPID = {0.0f, 0.0f};
+static HeadingPIDState headingPID{};
 static long encoderPIDStartDifference = 0;
-static const float DRIVE_ACCELERATION = 260.0f;
+static const float DRIVE_ACCELERATION = 360.0f;
 static const float DRIVE_DECELERATION = 450.0f;
 static const int MIN_APPROACH_SPEED = 18;
+static constexpr long CORNER_RADIUS_COUNTS = ENCODER_COUNTS_PER_WHEEL_LAP / 2;
+static constexpr int CORNER_DUTY = 60;
 
 void turnGyroDegrees(float degrees, bool turnRight);
 
@@ -31,7 +34,7 @@ static int encoderApproachSpeed(int targetSpeed, long countsRemaining, long targ
     return 0;
 
   const int direction = (targetSpeed < 0) ? -1 : 1;
-  const int speedMagnitude = abs(constrain(targetSpeed, -MOTOR_SPEED_LIMIT, MOTOR_SPEED_LIMIT));
+  const int speedMagnitude = abs(constrain(targetSpeed, -PID_TOP_SPEED, PID_TOP_SPEED));
   const int minimumSpeed = min(speedMagnitude, MIN_APPROACH_SPEED);
   const float pulsesPerSpeed = 12.0f;
   const int brakingSpeed = (int)lroundf(sqrtf(2.0f * DRIVE_DECELERATION * countsRemaining / pulsesPerSpeed));
@@ -42,8 +45,7 @@ static bool encoderDistanceReached(long countsRemaining, long targetCounts)
 {
   const float speed = fabsf(encoderPID.currentBaseSpeed);
   const float stoppingCounts = encoderPID.pulseRate * (0.06f + speed / (2.0f * DRIVE_DECELERATION));
-  return countsRemaining <= 0 ||
-         (speed <= MIN_APPROACH_SPEED + 6 && countsRemaining <= fminf(targetCounts * 0.25f, stoppingCounts));
+  return countsRemaining <= fminf(targetCounts * 0.25f, stoppingCounts);
 }
 
 void resetEncoderPID()
@@ -62,9 +64,10 @@ void resetEncoderPID()
   encoderPID.pulseRate = 0.0f;
   encoderPID.previousTimeUs = micros();
 
-  if (!updateCompass()) abortMotion("Gyro read failed before drive");
+  if (!sampleCompass()) abortMotion("Gyro read failed before drive");
   headingPID.targetYaw = getCompassYaw();
   headingPID.filteredYawRate = 0.0f;
+  headingPID.crossTrackCounts = 0.0f;
 }
 
 void resetHeadingPID(float targetYaw)
@@ -75,15 +78,15 @@ void resetHeadingPID(float targetYaw)
 
 void runEncoderPID(int baseSpeed)
 {
-  const float ENCODER_KP = 4.0f;
-  const float ENCODER_KI = 1.0f;
-  const float ENCODER_KD = 0.35f;
-  const float HEADING_KP = 4.0f;
-  const float HEADING_KD = 0.15f;
+  const float ENCODER_KP = 0.8f;
+  const float ENCODER_KI = 0.45f;
+  const float ENCODER_KD = 0.05f;
+  const float HEADING_KP = 3.0f;
+  const float HEADING_KD = 0.14f;
   const float HEADING_DEADBAND = 0.1f;
-  const float MAX_ENCODER_CORRECTION = 10.0f;
+  const float MAX_ENCODER_CORRECTION = 12.0f;
   const float MAX_HEADING_CORRECTION = 18.0f;
-  const float MAX_TOTAL_CORRECTION = 20.0f;
+  const float MAX_TOTAL_CORRECTION = 24.0f;
   const float CORRECTION_SPEED_RATIO = 0.30f;
   const float INTEGRAL_LIMIT = 2.0f;
   const float ERROR_DEADBAND = 1.0f;
@@ -96,7 +99,7 @@ void runEncoderPID(int baseSpeed)
 
   const float elapsed = (nowUs - encoderPID.previousTimeUs) / 1000000.0f;
   encoderPID.previousTimeUs = nowUs;
-  if (!updateCompass())
+  if (!sampleCompass())
   {
     if (!compassSampleIsRecent())
       abortMotion("Gyro signal lost during drive");
@@ -104,34 +107,48 @@ void runEncoderPID(int baseSpeed)
   }
   const float dt = constrain(elapsed, 0.005f, 0.05f);
 
-  const float requestedSpeed = constrain(baseSpeed, -MOTOR_SPEED_LIMIT, MOTOR_SPEED_LIMIT);
-  const bool accelerating = requestedSpeed * encoderPID.currentBaseSpeed >= 0.0f &&
-                            fabsf(requestedSpeed) > fabsf(encoderPID.currentBaseSpeed);
+  // Keep existing duty through 75. Map the 75..120 range onto 75..100% duty.
+  const int cruiseSpeed = 75;
+  const int limitedSpeed = constrain(baseSpeed, -PID_TOP_SPEED, PID_TOP_SPEED);
+  const int magnitude = abs(limitedSpeed);
+  float duty = magnitude;
+  if (magnitude > cruiseSpeed)
+    duty = cruiseSpeed + (magnitude - cruiseSpeed) * float(MOTOR_FULL_DUTY_PERCENT - cruiseSpeed) /
+                         (PID_TOP_SPEED - cruiseSpeed);
+  const float requestedDuty = copysignf(duty, limitedSpeed);
+  const bool accelerating = requestedDuty * encoderPID.currentBaseSpeed >= 0.0f &&
+                            duty > fabsf(encoderPID.currentBaseSpeed);
   const float rampRate = accelerating ? DRIVE_ACCELERATION : DRIVE_DECELERATION;
   const float maxSpeedChange = rampRate * dt;
-  encoderPID.currentBaseSpeed += constrain(requestedSpeed - encoderPID.currentBaseSpeed, -maxSpeedChange, maxSpeedChange);
+  encoderPID.currentBaseSpeed += constrain(requestedDuty - encoderPID.currentBaseSpeed, -maxSpeedChange, maxSpeedChange);
 
   long leftCount;
   long rightCount;
   readWheelEncoderCounts(leftCount, rightCount);
   const float averageCount = (leftCount + rightCount) * 0.5f;
-  const float pulseRate = (averageCount - encoderPID.previousAverageCount) / elapsed;
+  const float distance = averageCount - encoderPID.previousAverageCount;
+  const float pulseRate = distance / elapsed;
   encoderPID.previousAverageCount = averageCount;
   encoderPID.pulseRate += dt / (0.05f + dt) * (pulseRate - encoderPID.pulseRate);
   float error = (float)(rightCount - leftCount - encoderPIDStartDifference);
   if (fabsf(error) <= ERROR_DEADBAND)
     error = 0.0f;
 
-  const float errorRate = (error - encoderPID.previousError) / dt;
+  const float errorRate = (error - encoderPID.previousError) / elapsed;
   const float filterAlpha = dt / (ERROR_RATE_FILTER_SECONDS + dt);
   encoderPID.filteredErrorRate += filterAlpha * (errorRate - encoderPID.filteredErrorRate);
   encoderPID.previousError = error;
 
+  const float direction = (encoderPID.currentBaseSpeed < 0.0f) ? -1.0f : 1.0f;
   float headingError = getCompassYaw() - headingPID.targetYaw;
   while (headingError > 180.0f)
     headingError -= 360.0f;
   while (headingError < -180.0f)
     headingError += 360.0f;
+  // Estimate sideways travel in encoder counts relative to this straight.
+  headingPID.crossTrackCounts += direction * distance * sinf(headingError * DEG_TO_RAD);
+  const float interceptAngle = atan2f(headingPID.crossTrackCounts, ENCODER_COUNTS_PER_WHEEL_LAP * 0.5f) * RAD_TO_DEG;
+  headingError += direction * constrain(interceptAngle, -8.0f, 8.0f);
   if (fabsf(headingError) < HEADING_DEADBAND)
     headingError = 0.0f;
   const float headingRateAlpha = dt / (0.05f + dt);
@@ -139,7 +156,6 @@ void runEncoderPID(int baseSpeed)
                                 (getCompassRate() - headingPID.filteredYawRate);
   const float headingRate = headingPID.filteredYawRate;
 
-  const float direction = (encoderPID.currentBaseSpeed < 0.0f) ? -1.0f : 1.0f;
   const float encoderCorrectionLimit = fminf(MAX_ENCODER_CORRECTION,
                                               fabsf(encoderPID.currentBaseSpeed) * CORRECTION_SPEED_RATIO);
   const float encoderPTerm = ENCODER_KP * error;
@@ -164,29 +180,13 @@ void runEncoderPID(int baseSpeed)
                                   fabsf(headingCorrection) * 0.25f);
   const float signedCorrection = constrain(encoderCorrection + headingCorrection,
                                             -totalCorrectionLimit, totalCorrectionLimit);
-  float rightSpeed = encoderPID.currentBaseSpeed - signedCorrection;
-  float leftSpeed = encoderPID.currentBaseSpeed + signedCorrection;
-  const float peakSpeed = fmaxf(fabsf(rightSpeed), fabsf(leftSpeed));
-  if (peakSpeed > MOTOR_SPEED_LIMIT)
-  {
-    const float scale = MOTOR_SPEED_LIMIT / peakSpeed;
-    rightSpeed *= scale;
-    leftSpeed *= scale;
-  }
-  int rightCommand = (int)lroundf(rightSpeed);
-  const int trim = requestedSpeed == 0.0f ? 0 : min(2, MOTOR_SPEED_LIMIT - abs(rightCommand));
-  rightCommand -= trim;
-  int leftCommand = (int)lroundf(leftSpeed);
-  if (requestedSpeed != 0.0f && encoderPID.currentBaseSpeed != 0.0f)
-  {
-    const int direction = encoderPID.currentBaseSpeed < 0.0f ? -1 : 1;
-    const int minimumCommand = min(MOTOR_START_KICK_PERCENT, MOTOR_SPEED_LIMIT);
-    const int minimumWheelCommand = min(abs(leftCommand), abs(rightCommand));
-    const int commonBoost = max(0, minimumCommand - minimumWheelCommand);
-    leftCommand += direction * commonBoost;
-    rightCommand += direction * commonBoost;
-  }
-  runfd(leftCommand, rightCommand);
+  // Shift both wheels together so the driver can deliver the full steering difference.
+  const float steeringDuty = fabsf(signedCorrection);
+  const float minimumDuty = requestedDuty != 0.0f && encoderPID.currentBaseSpeed != 0.0f
+                                ? MOTOR_START_KICK_PERCENT + steeringDuty : 0.0f;
+  const float centerDuty = direction * constrain(fabsf(encoderPID.currentBaseSpeed),
+                                                 minimumDuty, MOTOR_FULL_DUTY_PERCENT - steeringDuty);
+  runfd(lroundf(centerDuty + signedCorrection), lroundf(centerDuty - signedCorrection));
 }
 
 void runHeadingPID(int baseSpeed)
@@ -228,6 +228,137 @@ void stopEncoderDrive()
   }
   runfd(0, 0);
   encoderPID.currentBaseSpeed = 0.0f;
+}
+
+// Each route segment measures from its own starting counts without clearing live interrupts.
+struct ForwardProgress
+{
+  long startLeft, startRight, lastLeft, lastRight;
+  unsigned long leftAt, rightAt;
+
+  ForwardProgress()
+  {
+    readWheelEncoderCounts(startLeft, startRight);
+    lastLeft = startLeft;
+    lastRight = startRight;
+    leftAt = rightAt = millis();
+  }
+
+  float counts()
+  {
+    long left, right;
+    readWheelEncoderCounts(left, right);
+    const unsigned long now = millis();
+    if (left != lastLeft) leftAt = now;
+    if (right != lastRight) rightAt = now;
+    if (now - leftAt >= ENCODER_STALL_MS || now - rightAt >= ENCODER_STALL_MS)
+      abortMotion("Drive encoder stalled");
+    lastLeft = left;
+    lastRight = right;
+    return ((left - startLeft) + (right - startRight)) * 0.5f;
+  }
+};
+
+static void driveStraightLeg(int speed, long counts, bool rollingExit)
+{
+  ForwardProgress progress;
+  long remaining = counts;
+  while (remaining > 0 && (rollingExit || !encoderDistanceReached(remaining, counts)))
+  {
+    // Give the wheels time to shed straight-line speed before the arc starts.
+    const long brakingDistance = rollingExit ? max(1L, remaining - CORNER_RADIUS_COUNTS / 3) : remaining;
+    int approach = encoderApproachSpeed(speed, brakingDistance, counts);
+    if (rollingExit)
+      approach = max(approach, min(speed, CORNER_DUTY));
+    runEncoderPID(approach);
+    delay(1);
+    remaining = counts - (long)progress.counts();
+  }
+}
+
+static long driveRollingCorner(Corner turn, long radius)
+{
+  const float sign = turn == Corner::Left ? 1.0f : -1.0f;
+  const float entryYaw = headingPID.targetYaw;
+  const float degreesPerCount = RAD_TO_DEG / radius;
+  const float arcLength = radius * HALF_PI;
+  ForwardProgress progress;
+  float distance = 0.0f;
+  float forwardCounts = 0.0f;
+  float lateralCounts = headingPID.crossTrackCounts;
+  float angle = getCompassYaw() - entryYaw;
+  float pulseRate = encoderPID.pulseRate;
+  float centerDuty = CORNER_DUTY;
+  unsigned long lastSample = micros();
+  const unsigned long started = millis();
+
+  while (distance < arcLength || fabsf(sign * angle - 90.0f) > 3.0f || fabsf(getCompassRate()) > 45.0f)
+  {
+    delay(5);
+    if (!compassSampleIsRecent() || !sampleCompass())
+      abortMotion("Gyro lost in corner");
+    if (millis() - started >= 2000)
+      abortMotion("Corner timed out");
+    const unsigned long now = micros();
+    const float dt = (now - lastSample) * 1.0e-6f;
+    lastSample = now;
+    const float newDistance = progress.counts();
+    const float step = newDistance - distance;
+    const float newAngle = getCompassYaw() - entryYaw;
+    const float midAngle = (angle + newAngle) * 0.5f * DEG_TO_RAD;
+    forwardCounts += step * cosf(midAngle);
+    lateralCounts += step * sinf(midAngle);
+    angle = newAngle;
+    distance = newDistance;
+    pulseRate += dt / (0.035f + dt) * (step / dt - pulseRate);
+
+    const float reference = fminf(90.0f, distance * degreesPerCount);
+    const float angleError = reference - sign * angle;
+    if (fabsf(angleError) > 25.0f)
+      abortMotion("Corner off heading");
+    const float targetRate = constrain((90.0f - reference) / 0.055f, 0.0f, pulseRate * degreesPerCount);
+    const float steering = constrain(0.18f * targetRate + 2.3f * angleError +
+                                     0.12f * (targetRate - sign * getCompassRate()), -46.0f, 46.0f);
+    const float cruise = CORNER_DUTY - fminf(20.0f, fabsf(angleError));
+    centerDuty = constrain(cruise, fabsf(steering) + 2.0f, MOTOR_FULL_DUTY_PERCENT - fabsf(steering));
+    runfd(lroundf(centerDuty - sign * steering), lroundf(centerDuty + sign * steering));
+  }
+
+  // Rotate the measured endpoint into the outgoing straight's coordinate system.
+  resetHeadingPID(entryYaw + sign * 90.0f);
+  headingPID.crossTrackCounts = -sign * (forwardCounts - radius);
+  headingPID.filteredYawRate = getCompassRate();
+  encoderPID.currentBaseSpeed = centerDuty;
+  encoderPID.pulseRate = pulseRate;
+  return lroundf(sign * lateralCounts);
+}
+
+static void runForwardPath(std::initializer_list<DriveLeg> legs, PathEnd end)
+{
+  resetWheelEncoderCounts();
+  resetEncoderPID();
+  long alreadyTraveled = 0;
+  for (auto leg = legs.begin(); leg != legs.end(); ++leg)
+  {
+    const bool corner = leg->turn != Corner::None;
+    long radius = 0;
+    if (corner)
+    {
+      radius = min(CORNER_RADIUS_COUNTS, leg->counts / 2);
+      if (leg + 1 != legs.end())
+        radius = min(radius, (leg + 1)->counts / 2);
+      if (radius <= 0) abortMotion("Corner too short");
+    }
+    driveStraightLeg(leg->speed, leg->counts - alreadyTraveled - radius, corner);
+    if (corner)
+      alreadyTraveled = driveRollingCorner(leg->turn, radius);
+    else
+      alreadyTraveled = 0;
+  }
+  if (end == PathEnd::FrontLine)
+    finishAtFrontLine();
+  else
+    stopEncoderDrive();
 }
 
 void runblock_encoder()
@@ -526,8 +657,8 @@ static void setPivotTurn(bool turnRight, int speed)
 
 void turnGyroDegrees(float degrees, bool turnRight)
 {
-  const int TURN_POWER_PERCENT = 75;
-  const int PULSE_POWER_PERCENT = 100;
+  const int TURN_POWER_PERCENT = 85;
+  const int PULSE_POWER_PERCENT = 160;
   const unsigned long MAX_PULSE_MS = 60;
   const float TURN_TOLERANCE = 1.0f;
   const float STILL_RATE_DPS = 3.0f;

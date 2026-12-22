@@ -3,6 +3,17 @@
 #include <MPU6050_light.h>
 #include <driver/ledc.h>
 #include <esp32-hal-matrix.h>
+#include <initializer_list>
+
+enum class Corner { None, Left, Right };
+enum class PathEnd { Stop, FrontLine };
+struct DriveLeg
+{
+  int speed;
+  long counts;  // Distance between the original square corner waypoints.
+  Corner turn;
+};
+static void runForwardPath(std::initializer_list<DriveLeg> legs, PathEnd end);
 
 namespace Board
 {
@@ -116,7 +127,8 @@ static bool beginGyro()
 }
 
 const int ENCODER_COUNTS_PER_WHEEL_LAP = 423;
-const int MOTOR_SPEED_LIMIT = 160;
+constexpr int PID_TOP_SPEED = 120;
+constexpr int MOTOR_FULL_DUTY_PERCENT = 100;
 constexpr int CUBE_KICK_MENU = 11;
 const unsigned long LINE_SEARCH_TIMEOUT_MS = 8000;
 const unsigned long ENCODER_STALL_MS = 1000;
@@ -214,7 +226,7 @@ bool writeDriveMotor(int motor, int signedPercent)
     return false;
   }
   const unsigned index = motor - 1;
-  const int speed = constrain(signedPercent, -100, 100);
+  const int speed = constrain(signedPercent, -MOTOR_FULL_DUTY_PERCENT, MOTOR_FULL_DUTY_PERCENT);
   int &last = lastCommand[index];
   const unsigned long now = millis();
   if (speed == 0)
@@ -581,10 +593,14 @@ void readport()
 void linestop()
 {
   requireFrontSensors();
-  readport();
-  updateCompass();
   resetWheelEncoderCounts();
-  resetHeadingPID(getCompassYaw());
+  resetEncoderPID();
+  finishAtFrontLine();
+}
+
+void finishAtFrontLine()
+{
+  requireFrontSensors();
   const unsigned long startedAt = millis();
   int blackStableCount = 0;
 
