@@ -50,7 +50,7 @@ void showAngleDebug(float yaw)
 const char *menuName(int item)
 {
   static const char *const names[] = {
-    "Choose with knob", "1  Read sensors", "2  Green / cube", "3  Cube pusher",
+    "Choose with knob", "1  Read sensors", "2  Green / cube", "3  Encoder debug",
     "4  Color route", "5  Turn right 70 deg", "6  Encoder run", "7  PID line stop",
     "8  Left turn", "9  Right turn", "10 Main program", "11 Cube servo kick"
   };
@@ -60,7 +60,21 @@ const char *menuName(int item)
 void msg_MENU() { showScreen("67 robot", menuName(0)); }
 void msg111() { showScreen("Menu", menuName(1)); }
 void msg222() { showScreen("Menu", menuName(2)); }
-void msg333() { showScreen("Menu", menuName(3)); }
+void msg333()
+{
+  static unsigned long lastUpdate = 0;
+  const unsigned long now = millis();
+  if (now - lastUpdate < 100)
+    return;
+  lastUpdate = now;
+
+  long m2Count, m4Count;
+  readWheelEncoderCounts(m2Count, m4Count);
+  char body[64];
+  snprintf(body, sizeof(body), "M2 D2: %ld\nM4 D3: %ld\nTurn wheels to test",
+           m2Count, m4Count);
+  showScreen(menuName(3), body);
+}
 void msg444() { showScreen("Menu", menuName(4)); }
 void msg555() { showScreen("Menu", menuName(5)); }
 void msg666()

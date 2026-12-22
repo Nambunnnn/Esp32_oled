@@ -283,50 +283,42 @@ void comeback() // after color_yellow
   linestop();
 }
 
-void runForwardPIDForEncoderCounts(int speed, int32_t targetEncoderCounts)
+void runForwardPIDForEncoderCounts(int speed, long targetEncoderCounts)
 {
-  int32_t m2Count = 0, m4Count = 0;
-  if (speed > 0 && targetEncoderCounts > 0)
+  if (targetEncoderCounts <= 0 || speed <= 0)
   {
-    resetWheelEncoderCounts();
-    resetEncoderPID();
-    const int speedLimit = min(speed, MOTOR_SPEED_LIMIT);
-    uint32_t lastProgress = millis();
-    const uint32_t noProgressTimeoutMs = 3000;
-    int leftCommand = 0, rightCommand = 0;
+    //ao();
+    return;
+  }
 
-    while (true)
-    {
-      const int32_t previousM2 = m2Count, previousM4 = m4Count;
-      readWheelEncoderCounts(m2Count, m4Count);
-      const int32_t countsRemaining = targetEncoderCounts - averageWheelEncoderCounts(m2Count, m4Count);
-      if (countsRemaining <= 0)
-        break;
+  //ao();
+  resetWheelEncoderCounts();
+  resetEncoderPID();
 
-      const uint32_t now = millis();
-      if (m2Count != previousM2 || m4Count != previousM4)
-        lastProgress = now;
-      const uint32_t quietMs = now - lastProgress;
-      if (quietMs >= noProgressTimeoutMs)
-      {
-        static char fault[68];
-        snprintf(fault, sizeof(fault), "No progress\nM2 %ld  M4 %ld\nTarget %ld", m2Count, m4Count, targetEncoderCounts);
-        abortMotion(fault);
-      }
-      const int approachSpeed = forwardApproachSpeed(speedLimit, countsRemaining, quietMs);
-      updateEncoderSpeeds(approachSpeed, leftCommand, rightCommand);
-      commandWheels(leftCommand, rightCommand);
-      delay(1);
-    }
+  long leftCount = 0;
+  long rightCount = 0;
+  unsigned long lastPulseAt = millis();
+  while (true)
+  {
+    const long previousLeft = leftCount, previousRight = rightCount;
+    readWheelEncoderCounts(leftCount, rightCount);
+
+    const long averageEncoderCount = averageWheelEncoderCounts(leftCount, rightCount);
+    const long countsRemaining = targetEncoderCounts - averageEncoderCount;
+    if (encoderDistanceReached(countsRemaining, targetEncoderCounts))
+      break;
+
+    if (leftCount != previousLeft || rightCount != previousRight)
+      lastPulseAt = millis();
+    else if (millis() - lastPulseAt >= 3000UL)
+      abortMotion("No M2/M4 pulses");
+
+    const int approachSpeed = encoderApproachSpeed(speed, countsRemaining, targetEncoderCounts);
+    runEncoderPID(approachSpeed);
+    delay(1);
   }
 
   stopEncoderDrive();
-  Serial.print(F("Forward stop target="));
-  Serial.print(targetEncoderCounts);
-  Serial.print(F(" M2="));
-  Serial.print(m2Count);
-  Serial.print(F(" M4="));
-  Serial.println(m4Count);
 }
 
 void Go_Tilted(int speed, unsigned long durationMs)

@@ -70,14 +70,12 @@ static int speedForStoppingDistance(int speedLimit, int minimumSpeed, int32_t re
   return (int)lroundf(constrain(brakingSpeed, min(minimumSpeed, speedLimit), speedLimit));
 }
 
-static int forwardApproachSpeed(int speedLimit, int32_t remaining, uint32_t quietMs)
+static bool encoderDistanceReached(long countsRemaining, long targetCounts)
 {
-  const int creepSpeed = 8;
-  const float deceleration = 90.0f; // Motor command units per second.
-  const uint32_t recoveryMs = 500;
-  // Ease the speed floor back up if friction stops the wheels during the final approach.
-  const int minimumSpeed = creepSpeed + (MIN_APPROACH_SPEED - creepSpeed) * min(quietMs, recoveryMs) / recoveryMs;
-  return speedForStoppingDistance(speedLimit, minimumSpeed, remaining, deceleration);
+  const float speed = fabsf(encoderPID.currentBaseSpeed);
+  const float stoppingCounts = encoderPID.pulseRate * (0.06f + speed / (2.0f * DRIVE_DECELERATION));
+  return countsRemaining <= 0 ||
+         (speed <= MIN_APPROACH_SPEED + 6 && countsRemaining <= fminf(targetCounts * 0.25f, stoppingCounts));
 }
 
 static int encoderApproachSpeed(int targetSpeed, long countsRemaining, long targetCounts)
@@ -240,9 +238,7 @@ static bool updateEncoderSpeeds(int baseSpeed, int &leftCommand, int &rightComma
 void runEncoderPID(int baseSpeed)
 {
   int leftCommand, rightCommand;
-  if (encoderLapLimitReached())
-    stopEncoderDrive();
-  else if (updateEncoderSpeeds(baseSpeed, leftCommand, rightCommand))
+  if (updateEncoderSpeeds(baseSpeed, leftCommand, rightCommand))
     commandWheels(leftCommand, rightCommand);
 }
 

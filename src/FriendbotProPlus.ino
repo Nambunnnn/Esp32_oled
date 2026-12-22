@@ -8,13 +8,10 @@ namespace Board
 {
   constexpr uint8_t sw1 = 29, knob = A15;
   constexpr uint8_t p1 = A0, p2 = A5, p3 = A2, p4 = A3;
-  // Indexed by wheel: front left (M1), back left (M2), front right (M3), back right (M4).
   constexpr uint8_t motors[] = {1, 2, 3, 4};
-  constexpr uint8_t encoders[] = {18, 19, 2, 3};
-  // Only M2 (back left, pin 19) and M4 (back right, pin 3) have encoders installed.
+  constexpr uint8_t encoders[] = {18, 2, 19, 3};
   constexpr bool hasEncoder[] = {false, true, false, true};
   constexpr int8_t forwardPolarity[] = {1, 1, 1, 1};
-  // M3 (front right) spins faster than the other motors, so scale it down by 1/2.
   constexpr float speedScale[] = {1.0f, 1.0f, 0.5f, 1.0f};
   constexpr bool cubeServoEnabled = true;
   constexpr uint8_t cubeServo = SV1pin;
@@ -81,8 +78,8 @@ static void readWheelEncoderCounts(long &left, long &right)
 {
   ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
   {
-    left = wheelPulses[1];  // M2, D19
-    right = wheelPulses[3]; // M4, D3
+    left = wheelPulses[1];
+    right = wheelPulses[3];
   }
 }
 
@@ -187,8 +184,25 @@ void setup()
   {
     if (Board::hasEncoder[i])
     {
+      const int interruptNumber = digitalPinToInterrupt(Board::encoders[i]);
+      if (interruptNumber == NOT_AN_INTERRUPT)
+      {
+        Serial.print("M");
+        Serial.print(i + 1);
+        Serial.print(" encoder pin D");
+        Serial.print(Board::encoders[i]);
+        Serial.println(" has no interrupt");
+        continue;
+      }
+
       pinMode(Board::encoders[i], INPUT_PULLUP);
-      attachInterrupt(digitalPinToInterrupt(Board::encoders[i]), onPulse[i], RISING);
+      attachInterrupt(interruptNumber, onPulse[i], CHANGE);
+      Serial.print("M");
+      Serial.print(i + 1);
+      Serial.print(" encoder D");
+      Serial.print(Board::encoders[i]);
+      Serial.print(" IRQ ");
+      Serial.println(interruptNumber);
     }
   }
   cubeReady = beginCubeServo();
@@ -226,11 +240,14 @@ void loop()
   static int lastMenu = -1;
   static bool showSensors = false;
 
+
   if (selectedMenu != lastMenu)
   {
     lastMenu = selectedMenu;
     showSensors = false;
     routeFault = nullptr;
+    if (selectedMenu == 3)
+      resetWheelEncoderCounts();
     Serial.print("menu : ");
     Serial.println(selectedMenu);
   }
@@ -255,7 +272,7 @@ void loop()
       routeFault = nullptr;
       if (setjmp(routeExit) == 0)
       {
-        if (selectedMenu >= 2 && selectedMenu < CUBE_KICK_MENU)
+        if (selectedMenu >= 2 && selectedMenu < CUBE_KICK_MENU && selectedMenu != 3)
         {
           if (startupFault)
             abortMotion(startupFault);
@@ -272,7 +289,6 @@ void loop()
           color_green();
           break;
         case 3:
-          wang1();
           break;
         case 4:
           program4();
