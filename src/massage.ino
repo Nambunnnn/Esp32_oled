@@ -1,100 +1,57 @@
-#include <Adafruit_GFX.h>
-#include <Adafruit_SSD1306.h>
-
-static Adafruit_SSD1306 oled(128, 64, &Wire, -1);
 static bool oledReady = false;
-static bool angleOverlayVisible = false;
-static uint8_t angleOverlayBackground[72];
-static const size_t ANGLE_OVERLAY_BUFFER_OFFSET = 7 * 128 + 56;
+static char screenTitle[32] = "", screenBody[96] = "";
 
 bool beginDisplay()
 {
-  for (uint8_t address : Board::oledAddresses) {
-    Wire.beginTransmission(address);
-    if (Wire.endTransmission() == 0) {
-      oledReady = oled.begin(SSD1306_SWITCHCAPVCC, address, true, false);
-      if (oledReady) {
-        oled.setTextSize(1);
-        oled.setTextColor(SSD1306_WHITE);
-        oled.setTextWrap(true);
-      }
-      break;
-    }
+  Wire.beginTransmission(i2c_Address);
+  oledReady = Wire.endTransmission() == 0 && _oled.begin(i2c_Address, false);
+  if (oledReady) {
+    _oled.setTextSize(1);
+    _oled.setTextWrap(true);
+    _oled.setTextColor(SH110X_WHITE);
   }
   return oledReady;
 }
 
-static void renderScreen(const char *title, const char *body, uint32_t clockHz)
+static void paintScreen()
 {
-  static char lastTitle[32] = "", lastBody[96] = "";
-  if (oledReady && (strcmp(lastTitle, title) || strcmp(lastBody, body)) && selectI2cPins(Board::sda)) {
-    strlcpy(lastTitle, title, sizeof(lastTitle));
-    strlcpy(lastBody, body, sizeof(lastBody));
-    angleOverlayVisible = false;
-    Wire.setClock(clockHz);
-    oled.clearDisplay();
-    oled.setCursor(0, 0);
-    oled.println(title);
-    oled.drawFastHLine(0, 10, 128, SSD1306_WHITE);
-    oled.setCursor(0, 16);
-    oled.print(body);
-    oled.display();
-    Wire.setClock(100000);
+  _oled.clearDisplay();
+  _oled.setCursor(0, 0);
+  _oled.print(screenTitle);
+  _oled.drawFastHLine(0, 10, 128, SH110X_WHITE);
+  _oled.setCursor(0, 16);
+  _oled.print(screenBody);
+  if (AngleDebug && gyroReady) {
+    _oled.setCursor(56, 56);
+    _oled.print(F("Yaw "));
+    _oled.print(getCompassYaw(), 1);
   }
+  _oled.display();
 }
 
 void showScreen(const char *title, const char *body)
 {
-  renderScreen(title, body, 100000);
+  if (oledReady && (strcmp(screenTitle, title) || strcmp(screenBody, body))) {
+    strlcpy(screenTitle, title, sizeof(screenTitle));
+    strlcpy(screenBody, body, sizeof(screenBody));
+    paintScreen();
+  }
 }
 
 void showAngleDebug(float yaw)
 {
   static unsigned long lastUpdate = 0;
-  if (!AngleDebug)
-  {
-    if (angleOverlayVisible && oledReady && selectI2cPins(Board::sda))
-    {
-      Wire.setClock(400000);
-      memcpy(oled.getBuffer() + ANGLE_OVERLAY_BUFFER_OFFSET,
-             angleOverlayBackground, sizeof(angleOverlayBackground));
-      oled.display();
-      Wire.setClock(100000);
-      angleOverlayVisible = false;
-    }
-    return;
+  if (AngleDebug && initialized && oledReady && millis() - lastUpdate >= 500) {
+    lastUpdate = millis();
+    paintScreen();
   }
-
-  if (!initialized || !oledReady || millis() - lastUpdate < 500 ||
-      !selectI2cPins(Board::sda))
-    return;
-
-  const long yawTenths = lroundf(yaw * 10.0f);
-  const long yawMagnitude = labs(yawTenths);
-  const char *yawSign = yawTenths < 0 ? "-" : "+";
-  char value[20];
-  snprintf(value, sizeof(value), "Yaw %s%ld.%ld",
-           yawSign, yawMagnitude / 10, yawMagnitude % 10);
-  if (!angleOverlayVisible)
-    memcpy(angleOverlayBackground, oled.getBuffer() + ANGLE_OVERLAY_BUFFER_OFFSET,
-           sizeof(angleOverlayBackground));
-  Wire.setClock(400000);
-  oled.fillRect(56, 56, 72, 8, SSD1306_BLACK);
-  oled.setTextColor(SSD1306_WHITE, SSD1306_BLACK);
-  oled.setCursor(56, 56);
-  oled.print(value);
-  oled.display();
-  oled.setTextColor(SSD1306_WHITE);
-  Wire.setClock(100000);
-  angleOverlayVisible = true;
-  lastUpdate = millis();
 }
 
 const char *menuName(int item)
 {
   static const char *const names[] = {
-    "Choose with knob", "1  Read sensors", "2  Green / cube", "3  Left / back stop",
-    "4  Color route", "5  Compass right", "6  Encoder run", "7  PID line stop",
+    "Choose with knob", "1  Read sensors", "2  Green / cube", "3  Cube pusher",
+    "4  Color route", "5  Turn right 70 deg", "6  Encoder run", "7  PID line stop",
     "8  Left turn", "9  Right turn", "10 Main program", "11 Cube servo kick"
   };
   return names[constrain(item, 0, 11)];
@@ -106,7 +63,15 @@ void msg222() { showScreen("Menu", menuName(2)); }
 void msg333() { showScreen("Menu", menuName(3)); }
 void msg444() { showScreen("Menu", menuName(4)); }
 void msg555() { showScreen("Menu", menuName(5)); }
-void msg666() { showScreen("Menu", menuName(6)); }
+void msg666()
+{
+  long m2Count, m4Count;
+  readWheelEncoderCounts(m2Count, m4Count);
+  char body[64];
+  snprintf(body, sizeof(body), "Avg %ld/%d\nM2 %ld\nM4 %ld\nSW1 to run",
+           averageWheelEncoderCounts(m2Count, m4Count), ENCODER_COUNTS_PER_WHEEL_LAP, m2Count, m4Count);
+  showScreen(menuName(6), body);
+}
 void msg777() { showScreen("Menu", menuName(7)); }
 void msg888() { showScreen("Menu", menuName(8)); }
 void msg999() { showScreen("Menu", menuName(9)); }
@@ -150,6 +115,6 @@ void readport_matrix()
     lastSample = millis();
     readport();
     displaySensors(1, 4);
-    Serial.printf("P1=%d P2=%d P3=%d P4=%d (-1 unassigned)\n", port1, port2, port3, port4);
+    Serial.println(screenBody);
   }
 }

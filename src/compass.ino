@@ -1,3 +1,21 @@
+static bool beginGyro()
+{
+  const uint8_t addresses[] = {0x68, 0x69};
+  for (uint8_t addr : addresses) {
+    mpu.setAddress(addr);
+    Wire.beginTransmission(addr);
+    Wire.write(0x75); // WHO_AM_I
+    if (Wire.endTransmission(false) != 0 || Wire.requestFrom(addr, (uint8_t)1) != 1)
+      continue;
+    const int id = Wire.read();
+    if (id == 0x68 || id == 0x70) {
+      return mpu.begin(1) == 0 &&
+             mpu.readData(MPU6050_GYRO_CONFIG_REGISTER) == 0x08;
+    }
+  }
+  return false;
+}
+
 static float gyroBias = 0.0f;
 static float compassYaw = 0.0f;
 static float compassRate = 0.0f;
@@ -7,7 +25,7 @@ static const unsigned long COMPASS_SAMPLE_LIMIT_US = 60000UL;
 
 static bool readGyroZ(float &rate)
 {
-  if (!selectI2cPins(gyroSda))
+  if (!gyroReady)
     return false;
   const uint8_t address = mpu.getAddress();
   Wire.beginTransmission(address);
@@ -19,7 +37,7 @@ static bool readGyroZ(float &rate)
   const int low = Wire.read();
   if (high < 0 || low < 0)
     return false;
-  const int16_t raw = (int16_t)((high << 8) | low);
+  const int16_t raw = (int16_t)(((uint16_t)high << 8) | (uint16_t)low);
   rate = raw / 65.5f; // MPU6050 set to +/-500 degrees per second in setup.
   return true;
 }
@@ -110,26 +128,25 @@ void calibrateYaw()
   compassYaw = 0.0f;
   compassRate = 0.0f;
   compassHasSample = false;
-  updateCompass();
+  sampleCompass();
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////
 
 void runcompass(int wheel_pulse)
 {
-  requireEncoders();
   resetWheelEncoderCounts();
-  if (!updateCompass()) abortMotion("Gyro read failed");
+  if (!sampleCompass()) abortMotion("Gyro read failed");
   yawAngle1 = getCompassYaw();
   long left = 0, right = 0;
   unsigned long lastProgress = millis();
   long lastTotal = 0;
   while (left < wheel_pulse && right < wheel_pulse) {
-    if (!updateCompass()) abortMotion("Gyro read failed");
+    if (!sampleCompass()) abortMotion("Gyro read failed");
     direct_degree = 1000 + (getCompassYaw() - yawAngle1);
     if (direct_degree > 1001) runfd(50, 0);
     else if (direct_degree < 999) runfd(0, 50);
-    else runfd(50, 51);
+    else runfd(50, 50);
     delay(1);
     readWheelEncoderCounts(left, right);
     if (left + right != lastTotal) {
@@ -163,55 +180,14 @@ void testcompass()
   }
 }
 
-static void turnWithCompass(float target, bool turnRight)
-{
-  ao();
-  if (target < 0.5f)
-    return;
-
-  if (!updateCompass())
-    abortMotion("Gyro read failed before turn");
-
-  const float startYaw = getCompassYaw();
-  float previousAngle = 0.0f;
-  unsigned long previousTimeUs = micros();
-  const unsigned long turnStart = millis();
-  const unsigned long timeoutMs = (unsigned long)max(3000.0f, target * 100.0f);
-
-  while (millis() - turnStart < timeoutMs)
-  {
-    if (!updateCompass() || micros() - previousTimeUs > COMPASS_SAMPLE_LIMIT_US)
-      abortMotion("Gyro signal lost during turn");
-
-    const float angle = getCompassYaw() - startYaw;
-    const float remaining = target - fabsf(angle);
-    if (remaining <= 0.8f)
-    {
-      ao();
-      return;
-    }
-
-    const unsigned long nowUs = micros();
-    const float dt = constrain((nowUs - previousTimeUs) / 1000000.0f, 0.005f, 0.05f);
-    const float turnRate = fabsf(angle - previousAngle) / dt;
-    const int speed = (int)constrain(remaining * 2.0f - turnRate * 0.12f, 12.0f, 50.0f);
-    previousAngle = angle;
-    previousTimeUs = nowUs;
-    setPivotTurn(turnRight, speed);
-    delay(5);
-  }
-
-  abortMotion("Gyro turn timed out");
-}
-
 void turncompass_RR(float targetAngle)
 {
-  turnWithCompass(fabsf(targetAngle), targetAngle > 0);
+  turnDegrees(fabsf(targetAngle), targetAngle > 0);
 }
 
 void turncompass_LL(float targetAngle)
 {
-  turnWithCompass(fabsf(targetAngle), targetAngle < 0);
+  turnDegrees(fabsf(targetAngle), targetAngle < 0);
 }
 
 void turn_RR_compass(int turn_degree) //   เลี้ยว ขวา โดยใช้เข็มทิศ แบบละเอียด 2 ขั้นตอน
@@ -225,7 +201,7 @@ void turn_RR_compass(int turn_degree) //   เลี้ยว ขวา โด�
   ao();       // หยุดมอเตอร์ก่อนเริ่มการเลี้ยว
   delay(100); // รอให้หุ่นยนต์หยุดนิ่งสนิท
 
-  if (!updateCompass()) abortMotion("Gyro read failed");
+  if (!sampleCompass()) abortMotion("Gyro read failed");
   float yawAngle1 = getCompassYaw(); // เก็บค่ามุมก่อนหมุน
   float targetAngle = turn_degree;
   const unsigned long startedAt = millis();
@@ -235,7 +211,7 @@ void turn_RR_compass(int turn_degree) //   เลี้ยว ขวา โด�
   auto getDeltaAngle = [&]()
   {
     if (millis() - startedAt >= timeout) abortMotion("Gyro turn timed out");
-    if (!updateCompass()) abortMotion("Gyro read failed");
+    if (!sampleCompass()) abortMotion("Gyro read failed");
     float currentAngle = getCompassYaw(); // อัพเดทค่ามุมปัจจุบัน
     return BASE_ANGLE + (currentAngle - yawAngle1);
   };
@@ -304,7 +280,7 @@ void turn_LL_compass(int turn_degree) //  เลี้ยว ซ้าย โด
   ao();       // หยุดมอเตอร์ก่อนเริ่มการเลี้ยว
   delay(100); // รอให้หุ่นยนต์หยุดนิ่งสนิท
 
-  if (!updateCompass()) abortMotion("Gyro read failed");
+  if (!sampleCompass()) abortMotion("Gyro read failed");
   float yawAngle1 = getCompassYaw(); // เก็บค่ามุมก่อนหมุน
   float targetAngle = turn_degree;
   const unsigned long startedAt = millis();
@@ -314,7 +290,7 @@ void turn_LL_compass(int turn_degree) //  เลี้ยว ซ้าย โด
   auto getDeltaAngle = [&]()
   {
     if (millis() - startedAt >= timeout) abortMotion("Gyro turn timed out");
-    if (!updateCompass()) abortMotion("Gyro read failed");
+    if (!sampleCompass()) abortMotion("Gyro read failed");
     float currentAngle = getCompassYaw(); // อัพเดทค่ามุมปัจจุบัน
     return BASE_ANGLE + (currentAngle - yawAngle1);
   };

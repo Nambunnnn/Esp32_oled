@@ -1,44 +1,27 @@
-#include <ESP32Servo.h>
-
-Servo myServo;
-
 bool beginCubeServo()
 {
-   myServo.setPeriodHertz(50);
-   myServo.attach(Board::cubeServo, 1000, 2000);
-   cubeReady = myServo.attached();
-   return cubeReady;
-}
-
-bool writeCubeServo(int angle)
-{
-   if (!cubeReady || !myServo.attached())
-      return false;
-
-   myServo.write(constrain(angle, 0, 180));
-   return true;
+  if (Board::cubeServoEnabled) SV1.attach(Board::cubeServo, 1000, 2000);
+  return SV1.attached();
 }
 
 static void moveCubePusher(int angle, unsigned long waitMs)
 {
-   if (!writeCubeServo(angle))
-   {
-      abortMotion("Cube servo PWM failed");
-      return;
-   }
-
-   delay(waitMs);
+  if (Board::cubeServoEnabled) {
+    requireCubeServo();
+    SV1.write(constrain(angle, 0, 180));
+    delay(waitMs);
+  }
 }
 
 void wang1()
 {
    const int homeAngle = 90;
-   const int dropAngle = 270;
+   const int dropAngle = 200;
    const int pushAngle = 45;
 
    ao();
    moveCubePusher(homeAngle, 100);
-   moveCubePusher(dropAngle,100);
+   moveCubePusher(dropAngle, 250);
    moveCubePusher(pushAngle, 100);
    moveCubePusher(homeAngle, 150);
 }

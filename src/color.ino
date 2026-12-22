@@ -1,6 +1,5 @@
 void black_Line(int action)
 { // หยุดเมิ้อเจอเส้น ดำ ด้านหน้า
-    requireFrontSensors();
     ao();
     resetEncoderPID();
 
@@ -18,6 +17,8 @@ void black_Line(int action)
             holdDriveFor(50);           // รอเวลาเพื่อรับคำสั่งถัดไป
             break;
         }
+        if (encoderLapLimitReached())
+            break;
         // Keep the encoder PID active while both front sensors are being sampled.
         runEncoderPID(50);
         yield();
@@ -58,7 +59,6 @@ void black_Line(int action)
 ////////////////////////////////////////////////
 void color_green()
 { // หยุดเมิ้อเจอเส้น ดำ ด้านหน้า
-    requireFrontSensors();
     ao();
     resetEncoderPID();
     linestop();
@@ -78,7 +78,6 @@ void color_green()
 
 void color_red()
 { // หยุดเมิ้อเจอเส้น ดำ ด้านหน้า
-    requireFrontSensors();
     ao();
     resetEncoderPID();
     const unsigned long startedAt = millis();
@@ -95,6 +94,8 @@ void color_red()
             holdDriveFor(50);           // รอเวลาเพื่อรับคำสั่งถัดไป
             break;
         }
+        if (encoderLapLimitReached())
+            break;
         runEncoderPID(60);
 
     } // end  while
@@ -113,7 +114,6 @@ void color_red()
 void color_yellow()
 { // หยุดเมิ้อเจอเส้น ดำ ด้านหน้า
 
-    requireFrontSensors();
     ao();
     resetEncoderPID();
     const unsigned long startedAt = millis();
@@ -130,6 +130,8 @@ void color_yellow()
             holdDriveFor(50);           // รอเวลาเพื่อรับคำสั่งถัดไป
             break;
         }
+        if (encoderLapLimitReached())
+            break;
         runEncoderPID(60);
 
     } // end  while
@@ -147,7 +149,6 @@ void color_yellow()
 
 void color_blue()
 { // หยุดเมิ้อเจอเส้น ดำ ด้านหน้า
-    requireFrontSensors();
     ao();
     resetEncoderPID();
 
@@ -166,6 +167,8 @@ void color_blue()
             holdDriveFor(30);           // รอเวลาเพื่อรับคำสั่งถัดไป
             break;
         }
+        if (encoderLapLimitReached())
+            break;
         runEncoderPID(60);
 
     } // end  while

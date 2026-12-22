@@ -249,14 +249,13 @@ void run_blue() // วิ่งไปสีน้ำเงิน
 
 void sybau()
 {
-  requireFrontSensors();
   readport();
 
-  if (port1 >= ref1 && port2 >= ref1)
+  if (port1 >= ref1 && port2 >= ref2)
   {
     Serial.println("No black line");
   }
-  else if (port1 < ref1 && port2 < ref1)
+  else if (port1 < ref1 && port2 < ref2)
   {
     Serial.println("Black line detected");
   }
@@ -284,35 +283,50 @@ void comeback() // after color_yellow
   linestop();
 }
 
-void runForwardPIDForEncoderCounts(int speed, long targetEncoderCounts)
+void runForwardPIDForEncoderCounts(int speed, int32_t targetEncoderCounts)
 {
-  if (targetEncoderCounts <= 0 || speed <= 0)
+  int32_t m2Count = 0, m4Count = 0;
+  if (speed > 0 && targetEncoderCounts > 0)
   {
-    //ao();
-    return;
-  }
+    resetWheelEncoderCounts();
+    resetEncoderPID();
+    const int speedLimit = min(speed, MOTOR_SPEED_LIMIT);
+    uint32_t lastProgress = millis();
+    const uint32_t noProgressTimeoutMs = 3000;
+    int leftCommand = 0, rightCommand = 0;
 
-  //ao();
-  resetWheelEncoderCounts();
-  resetEncoderPID();
+    while (true)
+    {
+      const int32_t previousM2 = m2Count, previousM4 = m4Count;
+      readWheelEncoderCounts(m2Count, m4Count);
+      const int32_t countsRemaining = targetEncoderCounts - averageWheelEncoderCounts(m2Count, m4Count);
+      if (countsRemaining <= 0)
+        break;
 
-  long leftCount = 0;
-  long rightCount = 0;
-  while (true)
-  {
-    readWheelEncoderCounts(leftCount, rightCount);
-
-    const long averageEncoderCount = (leftCount + rightCount) / 2;
-    const long countsRemaining = targetEncoderCounts - averageEncoderCount;
-    if (encoderDistanceReached(countsRemaining, targetEncoderCounts))
-      break;
-
-    const int approachSpeed = encoderApproachSpeed(speed, countsRemaining, targetEncoderCounts);
-    runEncoderPID(approachSpeed);
-    delay(1);
+      const uint32_t now = millis();
+      if (m2Count != previousM2 || m4Count != previousM4)
+        lastProgress = now;
+      const uint32_t quietMs = now - lastProgress;
+      if (quietMs >= noProgressTimeoutMs)
+      {
+        static char fault[68];
+        snprintf(fault, sizeof(fault), "No progress\nM2 %ld  M4 %ld\nTarget %ld", m2Count, m4Count, targetEncoderCounts);
+        abortMotion(fault);
+      }
+      const int approachSpeed = forwardApproachSpeed(speedLimit, countsRemaining, quietMs);
+      updateEncoderSpeeds(approachSpeed, leftCommand, rightCommand);
+      commandWheels(leftCommand, rightCommand);
+      delay(1);
+    }
   }
 
   stopEncoderDrive();
+  Serial.print(F("Forward stop target="));
+  Serial.print(targetEncoderCounts);
+  Serial.print(F(" M2="));
+  Serial.print(m2Count);
+  Serial.print(F(" M4="));
+  Serial.println(m4Count);
 }
 
 void Go_Tilted(int speed, unsigned long durationMs)
@@ -326,7 +340,7 @@ void Go_Tilted(int speed, unsigned long durationMs)
   const int driveSpeed = constrain(speed, -MOTOR_SPEED_LIMIT, MOTOR_SPEED_LIMIT);
   const unsigned long startTime = millis();
   resetEncoderPID();
-  while ((unsigned long)(millis() - startTime) < durationMs) {
+  while ((unsigned long)(millis() - startTime) < durationMs && !encoderLapLimitReached()) {
     runHeadingPID(driveSpeed);
     delay(1);
   }
@@ -335,24 +349,18 @@ void Go_Tilted(int speed, unsigned long durationMs)
 }
 
 void left_turn(){
-  turnEncoderRight(270);
-  //turncompass_LL(90);
-  //ao();
-  //delay(300);
+  turnEncoderLeft(90);
 }
 void right_turn(){
   turnEncoderRight(90);
-  //turncompass_RR(90);
-  //ao();
-  //delay(300);
 }
 void encoderRun(){
-  runForwardPIDForEncoderCounts(60, ENCODER_COUNTS_PER_WHEEL_LAP * 4);
+  runForwardPIDForEncoderCounts(60, ENCODER_COUNTS_PER_WHEEL_LAP);
 }
 
 // Main functions For Run
-int BASE_SPEED = 75;
-int SLOW_SPEED = 60;
+int BASE_SPEED = 30;
+int SLOW_SPEED = 20;
 
 void Go_Green(){
   runForwardPIDForEncoderCounts(BASE_SPEED, ENCODER_COUNTS_PER_WHEEL_LAP * 4);
@@ -428,7 +436,6 @@ void mainProgram()
 {
   showScreen("Main program", "Starting");
   delay(1000);
-  // One wheel lap is 286 encoder counts: runForwardPIDForEncoderCounts(25, ENCODER_COUNTS_PER_WHEEL_LAP);
   //Go_Green();
   //normal_motor();
   Go_Green();
