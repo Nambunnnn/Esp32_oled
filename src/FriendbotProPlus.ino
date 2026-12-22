@@ -8,7 +8,7 @@ namespace Board
 {
   constexpr uint8_t sw1 = 29, knob = A15;
   constexpr uint8_t p1 = A0, p2 = A5, p3 = A2, p4 = A3;
-  constexpr uint8_t motors[] = {1, 2, 3, 4};
+  constexpr uint8_t motors[] = {18, 2, 19, 3};
   constexpr uint8_t encoders[] = {18, 2, 19, 3};
   constexpr bool hasEncoder[] = {false, true, false, true};
   constexpr int8_t forwardPolarity[] = {1, 1, 1, 1};
@@ -196,7 +196,7 @@ void setup()
       }
 
       pinMode(Board::encoders[i], INPUT_PULLUP);
-      attachInterrupt(interruptNumber, onPulse[i], CHANGE);
+      attachInterrupt(interruptNumber, onPulse[i], RISING);
       Serial.print("M");
       Serial.print(i + 1);
       Serial.print(" encoder D");
