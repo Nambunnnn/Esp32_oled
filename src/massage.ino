@@ -50,7 +50,7 @@ void showAngleDebug(float yaw)
 const char *menuName(int item)
 {
   static const char *const names[] = {
-    "Choose with knob", "1  Read sensors", "2  Green / cube", "3  Encoder debug",
+    "Choose with knob", "1  Read sensors", "2  Green / cube", "3  Calibrate distance",
     "4  Color route", "5  Turn right 70 deg", "6  Encoder run", "7  PID line stop",
     "8  Left turn", "9  Right turn", "10 Main program", "11 Cube servo kick"
   };
@@ -60,19 +60,69 @@ const char *menuName(int item)
 void msg_MENU() { showScreen("67 robot", menuName(0)); }
 void msg111() { showScreen("Menu", menuName(1)); }
 void msg222() { showScreen("Menu", menuName(2)); }
+// Reserve the last four EEPROM bytes for the calibration and its check word.
+static void loadBlockCalibration()
+{
+  uint16_t stored[2];
+  EEPROM.get(EEPROM.length() - sizeof(stored), stored);
+  if (stored[0] > 0 && stored[1] == (uint16_t)(stored[0] ^ 0xA53C))
+    ENCODER_COUNTS_PER_WHEEL_LAP = stored[0];
+}
+
+static bool measuringBlock = false;
+static const char *calibrationStatus = "";
+
+static void enterBlockCalibration()
+{
+  stopDrive();
+  resetWheelEncoderCounts();
+  measuringBlock = false;
+  calibrationStatus = "Start at tile center";
+}
+
+static void pressBlockCalibration()
+{
+  if (!measuringBlock) {
+    stopDrive();
+    resetWheelEncoderCounts();
+    measuringBlock = true;
+    return;
+  }
+
+  long left, right;
+  readWheelEncoderCounts(left, right);
+  measuringBlock = false;
+  const long larger = max(left, right);
+  // A straight manual roll should move both encoders comparable distances.
+  if (min(left, right) < 4 || larger > 131070L ||
+      labs(left - right) > max(2L, larger / 8)) {
+    calibrationStatus = "Check M2/M4; retry";
+    return;
+  }
+
+  // Two wheels over two tiles: divide their total by four, rounded once.
+  const uint16_t perBlock = (left + right + 2L) / 4L;
+  const uint16_t stored[] = {perBlock, (uint16_t)(perBlock ^ 0xA53C)};
+  EEPROM.put(EEPROM.length() - sizeof(stored), stored);
+  ENCODER_COUNTS_PER_WHEEL_LAP = perBlock;
+  calibrationStatus = "Saved for next run";
+}
+
 void msg333()
 {
   static unsigned long lastUpdate = 0;
   const unsigned long now = millis();
-  if (now - lastUpdate < 100)
-    return;
+  if (now - lastUpdate < 100) return;
   lastUpdate = now;
-
-  long m2Count, m4Count;
-  readWheelEncoderCounts(m2Count, m4Count);
-  char body[64];
-  snprintf(body, sizeof(body), "M2 D2: %ld\nM4 D3: %ld\nTurn wheels to test",
-           m2Count, m4Count);
+  long left, right;
+  readWheelEncoderCounts(left, right);
+  char body[96];
+  if (measuringBlock) {
+    snprintf(body, sizeof(body), "Roll straight 60 cm\nM2 %ld  M4 %ld\nAt center: SW1 saves", left, right);
+  } else {
+    snprintf(body, sizeof(body), "%s\n%ld counts / 30 cm\nM2 %ld  M4 %ld\nSW1 starts 60 cm", calibrationStatus,
+             ENCODER_COUNTS_PER_WHEEL_LAP, left, right);
+  }
   showScreen(menuName(3), body);
 }
 void msg444() { showScreen("Menu", menuName(4)); }
@@ -82,8 +132,8 @@ void msg666()
   long m2Count, m4Count;
   readWheelEncoderCounts(m2Count, m4Count);
   char body[64];
-  snprintf(body, sizeof(body), "Avg %ld/%d\nM2 %ld\nM4 %ld\nSW1 to run",
-           averageWheelEncoderCounts(m2Count, m4Count), ENCODER_COUNTS_PER_WHEEL_LAP, m2Count, m4Count);
+  snprintf(body, sizeof(body), "Avg %ld/%ld\nM2 %ld\nM4 %ld\nSW1: %d blocks",
+           averageWheelEncoderCounts(m2Count, m4Count), ENCODER_COUNTS_PER_WHEEL_LAP * ENCODER_TEST_BLOCKS, m2Count, m4Count, ENCODER_TEST_BLOCKS);
   showScreen(menuName(6), body);
 }
 void msg777() { showScreen("Menu", menuName(7)); }

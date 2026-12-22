@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <ModelProPlus.h>
+#include <EEPROM.h>
 #include <MPU6050_light.h>
 #include <setjmp.h>
 #include <util/atomic.h>
@@ -8,21 +9,22 @@ namespace Board
 {
   constexpr uint8_t sw1 = 29, knob = A15;
   constexpr uint8_t p1 = A0, p2 = A5, p3 = A2, p4 = A3;
-  constexpr uint8_t motors[] = {18, 2, 19, 3};
-  constexpr uint8_t encoders[] = {18, 2, 19, 3};
-  constexpr bool hasEncoder[] = {false, true, false, true};
+  constexpr uint8_t motors[] = {1, 2, 3, 4};
+  // Model Pro+ V2.1 motor sockets M2 and M4. A5 belongs to line sensor P2.
+  constexpr uint8_t leftEncoderPin = 19, rightEncoderPin = 3;
   constexpr int8_t forwardPolarity[] = {1, 1, 1, 1};
   constexpr float speedScale[] = {1.0f, 1.0f, 0.5f, 1.0f};
   constexpr bool cubeServoEnabled = true;
   constexpr uint8_t cubeServo = SV1pin;
 }
 
-const int ENCODER_COUNTS_PER_WHEEL_LAP = 220; // M2 and M4 pulses per calibration lap.
+// Existing route expressions use this name for one 30 cm center-to-center move.
+long ENCODER_COUNTS_PER_WHEEL_LAP = 120L; // Starting estimate until menu 3 is calibrated.
+const int ENCODER_TEST_BLOCKS = 3;
 const int TURN_COUNTS_PER_90 = 220;
 const int MOTOR_SPEED_LIMIT = 100;
 const int CUBE_KICK_MENU = 11;
 const unsigned long LINE_SEARCH_TIMEOUT_MS = 8000;
-const unsigned long ENCODER_STALL_MS = 1000;
 
 const char *menuName(int item);
 
@@ -43,22 +45,8 @@ int direct_degree = 0;
 static jmp_buf routeExit;
 static volatile long wheelPulses[4] = {};
 static int wheelCommand[4] = {};
-static long lastWheelCount[4] = {};
-static unsigned long lastWheelProgress[4] = {};
-
-void pulseM1() { ++wheelPulses[0]; }
-void pulseM2() { ++wheelPulses[1]; }
-void pulseM3() { ++wheelPulses[2]; }
-void pulseM4() { ++wheelPulses[3]; }
-
-static void readWheelPulses(long *counts)
-{
-  ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
-  {
-    for (uint8_t i = 0; i < 4; ++i)
-      counts[i] = wheelPulses[i];
-  }
-}
+static void pulseM2() { ++wheelPulses[1]; }
+static void pulseM4() { ++wheelPulses[3]; }
 
 static void resetWheelEncoderCounts()
 {
@@ -66,11 +54,6 @@ static void resetWheelEncoderCounts()
   {
     for (uint8_t i = 0; i < 4; ++i)
       wheelPulses[i] = 0;
-  }
-  for (uint8_t i = 0; i < 4; ++i)
-  {
-    lastWheelCount[i] = 0;
-    lastWheelProgress[i] = millis();
   }
 }
 
@@ -106,27 +89,6 @@ void abortMotion(const char *reason)
   longjmp(routeExit, 1);
 }
 
-static void checkWheelProgress()
-{
-  static const char *const faults[] = {"M1 encoder stalled", "M2 encoder stalled",
-                                       "M3 encoder stalled", "M4 encoder stalled"};
-  const unsigned long now = millis();
-  long counts[4];
-  readWheelPulses(counts);
-  for (uint8_t i = 0; i < 4; ++i)
-  {
-    if (!Board::hasEncoder[i] || wheelCommand[i] == 0 || counts[i] != lastWheelCount[i])
-    {
-      lastWheelCount[i] = counts[i];
-      lastWheelProgress[i] = now;
-    }
-    else if (now - lastWheelProgress[i] >= ENCODER_STALL_MS)
-    {
-      abortMotion(faults[i]);
-    }
-  }
-}
-
 static void setWheel(uint8_t i, int speed)
 {
   speed = constrain(speed, -MOTOR_SPEED_LIMIT, MOTOR_SPEED_LIMIT);
@@ -138,23 +100,12 @@ static void setWheel(uint8_t i, int speed)
   }
 }
 
-static void commandWheels(int left, int right)
+void runfd(int left, int right)
 {
   setWheel(0, left);
   setWheel(1, left);
   setWheel(2, right);
   setWheel(3, right);
-}
-
-void runfd(int left, int right)
-{
-  checkWheelProgress();
-  commandWheels(left, right);
-}
-
-void runfdWithoutStallCheck(int left, int right)
-{
-  commandWheels(left, right);
 }
 
 void checkLineSearchTime(unsigned long startedAt)
@@ -179,32 +130,11 @@ void setup()
   const uint8_t analogPins[] = {Board::knob, Board::p1, Board::p2, Board::p3, Board::p4};
   for (uint8_t pin : analogPins)
     pinMode(pin, INPUT);
-  void (*const onPulse[])() = {pulseM1, pulseM2, pulseM3, pulseM4};
-  for (uint8_t i = 0; i < 4; ++i)
-  {
-    if (Board::hasEncoder[i])
-    {
-      const int interruptNumber = digitalPinToInterrupt(Board::encoders[i]);
-      if (interruptNumber == NOT_AN_INTERRUPT)
-      {
-        Serial.print("M");
-        Serial.print(i + 1);
-        Serial.print(" encoder pin D");
-        Serial.print(Board::encoders[i]);
-        Serial.println(" has no interrupt");
-        continue;
-      }
-
-      pinMode(Board::encoders[i], INPUT_PULLUP);
-      attachInterrupt(interruptNumber, onPulse[i], RISING);
-      Serial.print("M");
-      Serial.print(i + 1);
-      Serial.print(" encoder D");
-      Serial.print(Board::encoders[i]);
-      Serial.print(" IRQ ");
-      Serial.println(interruptNumber);
-    }
-  }
+  pinMode(Board::leftEncoderPin, INPUT_PULLUP);
+  pinMode(Board::rightEncoderPin, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(Board::leftEncoderPin), pulseM2, RISING);
+  attachInterrupt(digitalPinToInterrupt(Board::rightEncoderPin), pulseM4, RISING);
+  loadBlockCalibration();
   cubeReady = beginCubeServo();
   Wire.begin(); // Mega hardware I2C: SDA D20, SCL D21.
   Wire.setClock(400000UL);
@@ -246,8 +176,7 @@ void loop()
     lastMenu = selectedMenu;
     showSensors = false;
     routeFault = nullptr;
-    if (selectedMenu == 3)
-      resetWheelEncoderCounts();
+    if (selectedMenu == 3) enterBlockCalibration();
     Serial.print("menu : ");
     Serial.println(selectedMenu);
   }
@@ -289,6 +218,7 @@ void loop()
           color_green();
           break;
         case 3:
+          pressBlockCalibration();
           break;
         case 4:
           program4();
@@ -424,7 +354,7 @@ void linestop()
   runfd(-30, -30);
   holdDriveFor(100);
 
-  goback_encoder(120);
+  goback_encoder(routeOffsetCounts(120));
   ao();
 }
 
@@ -464,7 +394,6 @@ static void holdDriveFor(unsigned long durationMs)
   const unsigned long start = millis();
   while (millis() - start < durationMs)
   {
-    checkWheelProgress();
     if (gyroReady && !sampleCompass())
       abortMotion("Gyro read failed");
     const unsigned long elapsed = millis() - start;

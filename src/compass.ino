@@ -139,8 +139,6 @@ void runcompass(int wheel_pulse)
   if (!sampleCompass()) abortMotion("Gyro read failed");
   yawAngle1 = getCompassYaw();
   long left = 0, right = 0;
-  unsigned long lastProgress = millis();
-  long lastTotal = 0;
   while (left < wheel_pulse && right < wheel_pulse) {
     if (!sampleCompass()) abortMotion("Gyro read failed");
     direct_degree = 1000 + (getCompassYaw() - yawAngle1);
@@ -149,12 +147,6 @@ void runcompass(int wheel_pulse)
     else runfd(50, 50);
     delay(1);
     readWheelEncoderCounts(left, right);
-    if (left + right != lastTotal) {
-      lastTotal = left + right;
-      lastProgress = millis();
-    } else if (millis() - lastProgress >= ENCODER_STALL_MS) {
-      abortMotion("Wheel encoder stalled");
-    }
   }
   ao();
 }

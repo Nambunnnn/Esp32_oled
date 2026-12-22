@@ -47,11 +47,6 @@ static long averageWheelEncoderCounts(long m2Count, long m4Count)
   return total / 2;
 }
 
-static long encoderTargetForLap(long targetCount)
-{
-  return targetCount < ENCODER_COUNTS_PER_WHEEL_LAP ? targetCount : ENCODER_COUNTS_PER_WHEEL_LAP;
-}
-
 static float wrapAngle180(float angle)
 {
   while (angle > 180.0f)
@@ -68,14 +63,6 @@ static int speedForStoppingDistance(int speedLimit, int minimumSpeed, int32_t re
   const float pulsesPerSpeed = 12.0f;
   const float brakingSpeed = sqrtf(2.0f * deceleration * remaining / pulsesPerSpeed);
   return (int)lroundf(constrain(brakingSpeed, min(minimumSpeed, speedLimit), speedLimit));
-}
-
-static bool encoderDistanceReached(long countsRemaining, long targetCounts)
-{
-  const float speed = fabsf(encoderPID.currentBaseSpeed);
-  const float stoppingCounts = encoderPID.pulseRate * (0.06f + speed / (2.0f * DRIVE_DECELERATION));
-  return countsRemaining <= 0 ||
-         (speed <= MIN_APPROACH_SPEED + 6 && countsRemaining <= fminf(targetCounts * 0.25f, stoppingCounts));
 }
 
 static int encoderApproachSpeed(int targetSpeed, long countsRemaining, long targetCounts)
@@ -101,7 +88,7 @@ void resetEncoderPID()
   encoderPID.filteredErrorRate = 0.0f;
   encoderPID.currentBaseSpeed = 0.0f;
   encoderPID.currentCorrection = 0.0f;
-  encoderPID.previousAverageCount = (leftCount + rightCount) * 0.5f;
+  encoderPID.previousAverageCount = (static_cast<float>(leftCount) + rightCount) * 0.5f;
   encoderPID.pulseRate = 0.0f;
   encoderPID.previousTimeUs = micros();
 
@@ -239,7 +226,7 @@ void runEncoderPID(int baseSpeed)
 {
   int leftCommand, rightCommand;
   if (updateEncoderSpeeds(baseSpeed, leftCommand, rightCommand))
-    commandWheels(leftCommand, rightCommand);
+    runfd(leftCommand, rightCommand);
 }
 
 void runHeadingPID(int baseSpeed)
@@ -278,49 +265,58 @@ void runblock_encoder()
   // runMotorSigned(1, 0); runMotorSigned(2, 0);  ao();
 }
 
-void goback_encoder(int goback) // ถอยหลังโดยใช้อนโค้อเดอร์
+// The old route offsets were measured with 423 counts per block on the ESP32.
+static long routeOffsetCounts(int esp32Counts)
 {
-  if (goback <= 0)
-  {
-    ao();
-    return;
-  }
+  return (ENCODER_COUNTS_PER_WHEEL_LAP * esp32Counts + 211L) / 423L;
+}
 
-  ao();
+static void driveStraightDistance(int speed, long target)
+{
+  stopEncoderDrive();
+  if (target <= 0 || speed == 0) return;
   resetWheelEncoderCounts();
   resetEncoderPID();
-  const long targetCount = encoderTargetForLap(goback);
+  const int limit = abs(constrain(speed, -MOTOR_SPEED_LIMIT, MOTOR_SPEED_LIMIT));
+  const int crawl = min(MIN_APPROACH_SPEED, limit);
+  long left, right;
+  while (true) {
+    readWheelEncoderCounts(left, right);
+    const long remaining = target - averageWheelEncoderCounts(left, right);
+    // Cut power just before the center. Limit the predicted coast to 1 cm.
+    const float coast = fminf(encoderPID.pulseRate * 0.040f, ENCODER_COUNTS_PER_WHEEL_LAP / 30.0f);
+    if (remaining <= coast) break;
 
-  unsigned long lastLog = millis();
-  long leftCount = 0;
-  long rightCount = 0;
-
-  while (true)
-  {
-    readWheelEncoderCounts(leftCount, rightCount);
-    const long countsRemaining = targetCount - min(leftCount, rightCount);
-
-    if (encoderCountsReached(leftCount, rightCount, targetCount))
-    {
-      stopEncoderDrive();
-      break;
-    }
-
-    runEncoderPID(encoderApproachSpeed(-60, countsRemaining, targetCount));
-
-    if (millis() - lastLog >= 100)
-    {
-      Serial.print("Reverse encoder L/R: ");
-      Serial.print(leftCount);
-      Serial.print(" / ");
-      Serial.println(rightCount);
-      lastLog = millis();
-    }
-
+    // Estimate braking distance from actual speed in counts/s, so a change
+    // of encoder or wheel diameter does not change the deceleration profile.
+    const float base = fabsf(encoderPID.currentBaseSpeed);
+    const float countsPerSpeed = encoderPID.pulseRate / fmaxf(1.0f, base);
+    const float brakingSpeed = sqrtf(2.0f * DRIVE_DECELERATION * (remaining - coast) /
+                                     fmaxf(0.01f, countsPerSpeed));
+    const int approach = (int)lroundf(constrain(brakingSpeed, crawl, limit));
+    runEncoderPID(speed > 0 ? approach : -approach);
     delay(1);
   }
+  stopEncoderDrive();
+  // Keep coast pulses in this segment instead of charging them to the next one.
+  unsigned long stoppedAt = millis(), lastPulseAt = stoppedAt;
+  while (millis() - lastPulseAt < 60 && millis() - stoppedAt < 300) {
+    delay(5);
+    const long previousLeft = left, previousRight = right;
+    readWheelEncoderCounts(left, right);
+    if (left != previousLeft || right != previousRight) lastPulseAt = millis();
+  }
+  Serial.print(F("Target / M2 / M4: "));
+  Serial.print(target);
+  Serial.print('/');
+  Serial.print(left);
+  Serial.print('/');
+  Serial.println(right);
+}
 
-  // runMotorSigned(1, 0); runMotorSigned(2, 0);  ao();
+void goback_encoder(long counts)
+{
+  driveStraightDistance(-60, counts);
 }
 
 void run_encoder(int wheel_count) // wheel_count is an encoder-pulse target, not laps.
@@ -332,7 +328,7 @@ void run_encoder(int wheel_count) // wheel_count is an encoder-pulse target, not
   }
 
   const float BASE_SPEED = 60.0f;
-  const long targetCount = encoderTargetForLap(wheel_count);
+  const long targetCount = wheel_count;
 
   ao();
   resetWheelEncoderCounts();
@@ -374,7 +370,7 @@ void run_encoder(int wheel_count) // wheel_count is an encoder-pulse target, not
   showScreen("Encoder distance", result);
 }
 
-// Convenient distance API: 1.0 means one wheel revolution.
+// Convenient distance API: 1.0 means one calibrated 30x30 block.
 void run_encoder_laps(float laps)
 {
   if (laps <= 0.0f)
@@ -383,8 +379,7 @@ void run_encoder_laps(float laps)
     return;
   }
 
-  const int targetCounts = (int)(laps * ENCODER_COUNTS_PER_WHEEL_LAP + 0.5f);
-  run_encoder(targetCounts);
+  runForwardPIDForEncoderCounts(60, lroundf(laps * ENCODER_COUNTS_PER_WHEEL_LAP));
 }
 
 //////////////////////////////////////////////////////////////////////
@@ -396,7 +391,7 @@ void run_encoder2(int wheel_count)
     ao();
     return;
   }
-  const long targetCount = encoderTargetForLap(wheel_count);
+  const long targetCount = wheel_count;
   resetWheelEncoderCounts();
   resetEncoderPID();
 
@@ -414,7 +409,7 @@ void run_encoder2(int wheel_count)
   }
 
   // ao();
-  runfdWithoutStallCheck(0, 0); // ao();
+  runfd(0, 0); // ao();
   delay(30);
 }
 ///////////////////////////////////////////////////////////////////////
@@ -429,7 +424,7 @@ void run_encoder3(int speed_3, int wheel_count) // สำหรับ กำห�
 
   resetWheelEncoderCounts();
   resetEncoderPID();
-  const long targetCount = encoderTargetForLap(wheel_count);
+  const long targetCount = wheel_count;
 
   long leftCount;
   long rightCount;
@@ -445,7 +440,7 @@ void run_encoder3(int speed_3, int wheel_count) // สำหรับ กำห�
   }
 
   // ao();
-  runfdWithoutStallCheck(0, 0); // ao();
+  runfd(0, 0); // ao();
   delay(30);
   linestop();
   ao();
@@ -468,7 +463,7 @@ void run_encoder_headingPID(int baseSpeed, int wheel_count)
 
   resetWheelEncoderCounts();
   resetEncoderPID();
-  const long targetCount = encoderTargetForLap(wheel_count);
+  const long targetCount = wheel_count;
 
   long leftCount;
   long rightCount;
@@ -495,7 +490,7 @@ void run_encoder_bridge(int wheel_count) ///  สำหรับขึ้นส�
     ao();
     return;
   }
-  const long targetCount = encoderTargetForLap(wheel_count);
+  const long targetCount = wheel_count;
   resetWheelEncoderCounts();
   resetEncoderPID();
 
@@ -526,7 +521,7 @@ void run_encoder_ranad(int speed_con, int wheel_count) // สำหรับ ถ
   }
   resetWheelEncoderCounts();
   resetEncoderPID();
-  const long targetCount = encoderTargetForLap(wheel_count);
+  const long targetCount = wheel_count;
 
   long leftCount;
   long rightCount;
@@ -543,7 +538,7 @@ void run_encoder_ranad(int speed_con, int wheel_count) // สำหรับ ถ
   }
 
   // ao();
-  runfdWithoutStallCheck(0, 0); // ao();
+  runfd(0, 0); // ao();
   delay(30);
 }
 ////////////////////////////////////////////////////////////////////
@@ -552,17 +547,17 @@ static void setPivotTurn(bool turnRight, int speed)
 {
   if (speed <= 0)
   {
-    runfdWithoutStallCheck(0, 0);
+    runfd(0, 0);
     return;
   }
 
   if (turnRight)
   {
-    runfdWithoutStallCheck(speed, -speed);
+    runfd(speed, -speed);
   }
   else
   {
-    runfdWithoutStallCheck(-speed, speed);
+    runfd(-speed, speed);
   }
 }
 
@@ -583,7 +578,6 @@ static void turnEncoderPivot(int degrees, bool turnRight)
     long leftCount = 0;
     long rightCount = 0;
     readWheelEncoderCounts(leftCount, rightCount); // M2 (left), M4 (right)
-    checkWheelProgress();
 
     const long leftRem = target - leftCount;
     const long rightRem = target - rightCount;
