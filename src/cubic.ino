@@ -27,7 +27,7 @@ static void moveCubePusher(int angle, unsigned long waitMs)
       return;
    }
 
-   delay(waitMs);
+   waitDuringRoute(waitMs);
 }
 
 void wang1()
@@ -38,9 +38,9 @@ void wang1()
 
    ao();
    moveCubePusher(homeAngle, 25);
-   moveCubePusher(dropAngle, 100);
-   moveCubePusher(pushAngle, 100);
-   moveCubePusher(homeAngle, 25);
+   moveCubePusher(dropAngle,200);
+   moveCubePusher(pushAngle, 150);
+   moveCubePusher(homeAngle, 5);
 }
 
 void wang2()

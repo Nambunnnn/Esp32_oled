@@ -60,14 +60,15 @@ void color_green()
 { // หยุดเมิ้อเจอเส้น ดำ ด้านหน้า
     requireFrontSensors();
     ao();
+    resetEncoderPID();
     linestop();
-    dropGreenCube();
-}
 
-void dropGreenCube()
-{
     ao();
-    delay(100); // รอเวลาเพื่อรับคำสั่งถัดไป
+    //goback_encoder(143);
+
+    // หยุดการทำงานหลังจากออกจากลูป
+
+    waitDuringRoute(100);
     wang1();
     ao();
 

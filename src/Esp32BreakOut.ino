@@ -3,17 +3,6 @@
 #include <MPU6050_light.h>
 #include <driver/ledc.h>
 #include <esp32-hal-matrix.h>
-#include <initializer_list>
-
-enum class Corner { None, Left, Right };
-enum class PathEnd { Stop, FrontLine };
-struct DriveLeg
-{
-  int speed;
-  long counts;  // Distance between the original square corner waypoints.
-  Corner turn;
-};
-static void runForwardPath(std::initializer_list<DriveLeg> legs, PathEnd end);
 
 namespace Board
 {
@@ -74,10 +63,17 @@ namespace Board
 }
 
 const char *menuName(int item);
+void turnGyroDegrees(float degrees, bool turnRight);
 
 MPU6050 mpu(Wire);
 static int activeSda = -1;
 static uint8_t gyroSda = Board::sda;
+// MPU gyro range 3 is +/-2000 deg/s, including during full-power pivots.
+constexpr uint8_t GYRO_RANGE = 3;
+constexpr float GYRO_LSB_PER_DPS = 16.4f;
+static float routeTargetYaw = NAN;
+static float leftTurnYawSign = 0.0f;
+static float lastTurnErrorYaw = 0.0f;
 
 static bool selectI2cPins(uint8_t sda)
 {
@@ -120,15 +116,15 @@ static bool beginGyro()
     if (id == 0x68 || id == 0x70) { // MPU6050 and MPU6500
       gyroSda = sda;
       Serial.printf("Gyro ID 0x%02X on SDA %u\n", id, sda);
-      return mpu.begin(1) == 0 && mpu.readData(MPU6050_GYRO_CONFIG_REGISTER) == 0x08;
+      return mpu.begin(GYRO_RANGE) == 0 &&
+             mpu.readData(MPU6050_GYRO_CONFIG_REGISTER) == (GYRO_RANGE << 3);
     }
   }
   return false;
 }
 
 const int ENCODER_COUNTS_PER_WHEEL_LAP = 423;
-constexpr int PID_TOP_SPEED = 120;
-constexpr int MOTOR_FULL_DUTY_PERCENT = 100;
+const int MOTOR_SPEED_LIMIT = 100;
 constexpr int CUBE_KICK_MENU = 11;
 const unsigned long LINE_SEARCH_TIMEOUT_MS = 8000;
 const unsigned long ENCODER_STALL_MS = 1000;
@@ -218,7 +214,7 @@ bool beginDrive()
   return pwmReady;
 }
 
-bool writeDriveMotor(int motor, int signedPercent)
+bool writeDriveMotor(int motor, int signedPercent, bool useStartKick)
 {
   if (!pwmReady || motor < 1 || motor > 2)
   {
@@ -226,7 +222,7 @@ bool writeDriveMotor(int motor, int signedPercent)
     return false;
   }
   const unsigned index = motor - 1;
-  const int speed = constrain(signedPercent, -MOTOR_FULL_DUTY_PERCENT, MOTOR_FULL_DUTY_PERCENT);
+  const int speed = constrain(signedPercent, -100, 100);
   int &last = lastCommand[index];
   const unsigned long now = millis();
   if (speed == 0)
@@ -235,7 +231,7 @@ bool writeDriveMotor(int motor, int signedPercent)
     motorKickStartedAt[index] = now;
 
   int outputSpeed = speed;
-  if (speed != 0 && now - motorKickStartedAt[index] < MOTOR_START_KICK_MS)
+  if (useStartKick && speed != 0 && now - motorKickStartedAt[index] < MOTOR_START_KICK_MS)
     outputSpeed = (speed < 0 ? -1 : 1) * max(abs(speed), MOTOR_START_KICK_PERCENT);
 
   if (outputSpeed == last)
@@ -256,15 +252,25 @@ bool writeDriveMotor(int motor, int signedPercent)
   return true;
 }
 
+static void waitDuringRoute(unsigned long ms)
+{
+  if (isfinite(routeTargetYaw))
+    holdDriveFor(ms);
+  else
+    delay(ms);
+}
+
 void ao()
 {
   stopDrive();
-  delay(50);
+  waitDuringRoute(50);
 }
 
 void abortMotion(const char *reason)
 {
   stopDrive();
+  routeTargetYaw = NAN;
+  lastTurnErrorYaw = 0.0f;
   throw MotionFault{reason};
 }
 
@@ -390,8 +396,7 @@ void setup()
       if (selectI2cPins(gyroSda)) {
         mpu.calcOffsets(true, true);
         delay(220);
-        calibrateYaw();
-        if (!updateCompass())
+        if (!calibrateYaw())
           startupFault = "Gyro sample failed";
       } else {
         startupFault = "Gyro bus failed";
@@ -463,8 +468,7 @@ void loop()
         {
           checkMenuHardware(selectedMenu);
           showScreen("Running", menuName(selectedMenu));
-          calibrateYaw();
-          if (!updateCompass())
+          if (!zeroYaw())
             abortMotion("Gyro sample failed");
         }
         switch (selectedMenu)
@@ -595,32 +599,26 @@ void linestop()
   requireFrontSensors();
   resetWheelEncoderCounts();
   resetEncoderPID();
-  finishAtFrontLine();
-}
-
-void finishAtFrontLine()
-{
-  requireFrontSensors();
   const unsigned long startedAt = millis();
   int blackStableCount = 0;
 
   do
   {
-    delay(1);
+    delay(.25);
     readport();
     checkLineSearchTime(startedAt);
-    runHeadingPID(60);
+    runHeadingPID(50);
 
     if (port1 < ref1 && port2 < ref2 || port1 < color_ref && port2 < color_ref)
       blackStableCount++;
     else
       blackStableCount = 0;
   } while (blackStableCount < 3);
+  ao();
+  //runfd(-30, -30);
+  //holdDriveFor(100);
 
-  runfd(-30, -30);
-  holdDriveFor(100);
-
-  goback_encoder(120);
+  goback_encoder(165);
   ao();
 }
 
@@ -655,19 +653,19 @@ void testtime(int time_act)
   ao(); // หยุดการทำงานของอุปกรณ์
 }
 
-bool runMotorSigned(int motor, int speed)
+bool runMotorSigned(int motor, int speed, bool useStartKick)
 {
   if (!initialized)
     abortMotion(startupFault ? startupFault : "Drive not initialized");
-  if (!writeDriveMotor(motor, speed))
+  if (!writeDriveMotor(motor, speed, useStartKick))
     abortMotion("Motor PWM failed");
   return true;
 }
 
 void runfd(int motor1, int motor2) /// Signed speed: positive forward, negative reverse.
 {
-  runMotorSigned(1, motor1);
-  runMotorSigned(2, motor2);
+  runMotorSigned(1, motor1, true);
+  runMotorSigned(2, motor2, true);
 }
 
 /////////////////////////////////
